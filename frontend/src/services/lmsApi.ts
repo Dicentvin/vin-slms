@@ -15,8 +15,13 @@ async function handle<T>(res: Response): Promise<T> {
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
+export interface LmsChapter {
+  index: number; title: string;
+  startPage: number; endPage: number; chars?: number;
+}
 export interface LmsDocument {
   _id: string; id?: string;
+  chapters?: LmsChapter[]; chapterSource?: "none" | "outline" | "headings" | "blocks";
   title: string; description?: string;
   fileType: string; pages: number; fileUrl: string;
   totalChunks?: number; status?: string;
@@ -37,6 +42,7 @@ export interface QuizQuestion {
 export interface Quiz {
   _id: string; title: string;
   questions: QuizQuestion[]; totalQuestions: number;
+  chapters?: number[]; chapterLabels?: string[]; createdAt?: string;
 }
 export interface ChatMessage { role: "user" | "assistant"; content: string; }
 export interface LmsUser {
@@ -196,10 +202,11 @@ export const lmsAI = {
       method: "PATCH", headers: jsonHeaders(), body: JSON.stringify(data),
     }).then(handle<{ success: boolean; flashcard: Flashcard }>),
 
-  generateQuiz: (documentId: string, count = 10) =>
+  // chapters = chapter indexes to quiz on (omit for the whole document)
+  generateQuiz: (documentId: string, count = 10, chapters?: number[]) =>
     fetch(`${BASE}/api/ai/quiz`, {
       method: "POST", headers: jsonHeaders(),
-      body: JSON.stringify({ documentId, count }),
+      body: JSON.stringify({ documentId, count, chapters }),
     }).then(handle<{ success: boolean; quiz: Quiz }>),
 
   getQuizzes: (documentId: string) =>
