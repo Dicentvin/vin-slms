@@ -9,7 +9,6 @@ import {
   TrendingUp, Eye,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { toast } from "sonner";
 
 const SUBJECTS = [
   { name: "Mathematics", icon: <Sigma className="h-4 w-4" />,        bg: "gradient-navy text-white"                                   },
@@ -33,27 +32,18 @@ export default function TeacherDashboard() {
   const [pending,   setPending]   = useState<LmsDocument[]>([]);
   const [myMats,    setMyMats]    = useState<LmsDocument[]>([]);
   const [loading,   setLoading]   = useState(true);
-  const [approving, setApproving] = useState<string | null>(null);
 
+  // Only the admin approves uploads. Here `pending` = this teacher's own uploads still waiting.
   useEffect(() => {
-    Promise.all([lmsDocs.listPending(), lmsDocs.list()])
-      .then(([pRes, mRes]) => {
-        setPending(pRes.documents ?? []);
-        setMyMats((mRes.documents ?? []).slice(0, 5));
+    lmsDocs.list()
+      .then(res => {
+        const mine = res.documents ?? [];
+        setPending(mine.filter(d => d.approvalStatus === "pending"));
+        setMyMats(mine.slice(0, 5));
       })
       .catch(() => {})
       .finally(() => setLoading(false));
   }, []);
-
-  const handleApprove = async (id: string, action: "approve" | "reject") => {
-    setApproving(id);
-    try {
-      await lmsDocs.approve(id, action);
-      setPending(p => p.filter(d => d._id !== id));
-      toast.success(action === "approve" ? "Material approved!" : "Material rejected.");
-    } catch (err: any) { toast.error(err.message ?? "Failed"); }
-    finally { setApproving(null); }
-  };
 
   return (
     <div className="flex-1 space-y-6 p-6 page-fade">
@@ -75,7 +65,7 @@ export default function TeacherDashboard() {
             {pending.length > 0 && (
               <div className="mt-3 inline-flex items-center gap-2 bg-orange-500/20 border border-orange-400/30 text-orange-200 text-xs font-bold px-3 py-1.5 rounded-full">
                 <Clock className="h-3.5 w-3.5" />
-                {pending.length} submission{pending.length > 1 ? "s" : ""} awaiting review
+                {pending.length} upload{pending.length > 1 ? "s" : ""} awaiting admin approval
               </div>
             )}
           </div>
@@ -96,10 +86,10 @@ export default function TeacherDashboard() {
             sub: "Uploaded notes",
           },
           {
-            label: "Pending Review", value: pending.length,
+            label: "Awaiting Approval", value: pending.length,
             icon: <Clock className="h-5 w-5 text-white" />,
             bg: "gradient-orange", iconBg: "bg-white/20", url: "/lms/study",
-            sub: "Student submissions",
+            sub: "Waiting for the admin",
           },
           {
             label: "My Students", value: "—",
@@ -138,7 +128,7 @@ export default function TeacherDashboard() {
         {/* Left */}
         <div className="lg:col-span-4 space-y-6">
 
-          {/* Student submissions */}
+          {/* Uploads waiting for the admin */}
           <div className="bg-card border border-border rounded-2xl overflow-hidden shadow-sm">
             <div className="h-1 gradient-orange" />
             <div className="p-5">
@@ -147,8 +137,8 @@ export default function TeacherDashboard() {
                   <Clock className="h-4 w-4 text-white" />
                 </div>
                 <div>
-                  <h3 className="text-base font-bold text-foreground">Student Submissions</h3>
-                  <p className="text-xs text-muted-foreground">Review and approve student notes</p>
+                  <h3 className="text-base font-bold text-foreground">Awaiting Admin Approval</h3>
+                  <p className="text-xs text-muted-foreground">Students can use your uploads once the admin approves them</p>
                 </div>
                 {pending.length > 0 && (
                   <span className="bg-orange text-white text-xs font-bold px-2 py-0.5 rounded-full ml-auto">{pending.length}</span>
@@ -159,7 +149,7 @@ export default function TeacherDashboard() {
               ) : pending.length === 0 ? (
                 <div className="text-center py-8 border border-dashed border-border rounded-xl bg-muted/20">
                   <CheckCircle2 className="h-10 w-10 text-emerald-400 mx-auto mb-2" />
-                  <p className="text-sm font-semibold text-muted-foreground">All caught up — no pending submissions.</p>
+                  <p className="text-sm font-semibold text-muted-foreground">Nothing waiting — all your uploads have been reviewed.</p>
                 </div>
               ) : (
                 <div className="space-y-2">
@@ -173,19 +163,9 @@ export default function TeacherDashboard() {
                         <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
                           {doc.className && <span className="text-xs bg-navy/10 text-navy dark:bg-white/10 dark:text-white/70 px-1.5 py-0.5 rounded-full font-medium">{doc.className}</span>}
                           {doc.subject   && <span className="text-xs text-muted-foreground">{doc.subject}</span>}
-                          <span className="text-xs text-muted-foreground">· {doc.uploaderName ?? "Student"}</span>
                         </div>
                       </div>
-                      <div className="flex gap-1.5 shrink-0">
-                        <button disabled={approving === doc._id} onClick={() => handleApprove(doc._id, "approve")}
-                          className="h-8 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-bold transition-colors disabled:opacity-50">
-                          {approving === doc._id ? <Loader2 className="h-3 w-3 animate-spin" /> : "✓"}
-                        </button>
-                        <button disabled={approving === doc._id} onClick={() => handleApprove(doc._id, "reject")}
-                          className="h-8 px-3 rounded-lg border border-red-400 text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 text-xs font-bold transition-colors disabled:opacity-50">
-                          ✕
-                        </button>
-                      </div>
+                      <span className="text-[10px] font-bold px-2 py-1 rounded-full bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400 shrink-0">Pending</span>
                     </div>
                   ))}
                 </div>
