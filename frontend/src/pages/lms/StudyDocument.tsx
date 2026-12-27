@@ -20,7 +20,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   lmsDocs, lmsAI,
-  type LmsDocument, type LmsChapter, type Quiz, type Flashcard, type QuizQuestion, type ChatMessage,
+  type LmsDocument, type LmsChapter, type Quiz, type BankChapterStatus, type Flashcard, type QuizQuestion, type ChatMessage,
 } from "@/services/lmsApi";
 import { useAuth } from "@/hooks/AuthProvider";
 
@@ -433,6 +433,12 @@ function QuizTab({ docId, chapters }: { docId: string; chapters: LmsChapter[] })
   const [picking, setPicking]       = useState(false);   // chapter picker open
   const [selected, setSelected]     = useState<number[]>([]);
   const [count, setCount]           = useState(10);
+  const { user }                    = useAuth();
+  const isAdmin                     = user?.role === "admin";
+  const [bank, setBank]             = useState<Record<number, BankChapterStatus>>({});
+  const [bankMax, setBankMax]       = useState(2000);
+  const [target, setTarget]         = useState(500);
+  const [starting, setStarting]     = useState(false);
   const [current, setCurrent]       = useState(0);
   const [chosen, setChosen]         = useState<number|null>(null);
   const [answers, setAnswers]       = useState<{ correct:boolean }[]>([]);
@@ -440,6 +446,49 @@ function QuizTab({ docId, chapters }: { docId: string; chapters: LmsChapter[] })
 
   const questions: QuizQuestion[] = active?.questions ?? [];
   const showPicker = picking || !active || questions.length === 0;
+
+  // ── Question bank: sizes for everyone, building progress for the admin ───────
+  const loadBank = () =>
+    lmsAI.bankStatus(docId)
+      .then(r => {
+        const m: Record<number, BankChapterStatus> = {};
+        r.chapters.forEach(c => { m[c.chapterIndex] = c; });
+        setBank(m); setBankMax(r.max ?? 2000);
+      })
+      .catch(() => {});
+
+  useEffect(() => { if (hasChapters && showPicker) loadBank(); }, [docId, hasChapters, showPicker]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const anyActive = Object.values(bank).some(b => b.job && (b.job.status === "running" || b.job.status === "queued"));
+  useEffect(() => {
+    if (!isAdmin || !showPicker || !anyActive) return;
+    const t = setInterval(loadBank, 5000);
+    return () => clearInterval(t);
+  }, [isAdmin, showPicker, anyActive]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Quiz sizes: once the chosen chapters have a bank, bigger quizzes are possible (instant, random).
+  const bankTotal    = selected.reduce((n, i) => n + (bank[i]?.count ?? 0), 0);
+  const countOptions = hasChapters && bankTotal >= 10 ? [10, 20, 50, 100].filter(n => n <= bankTotal) : [5, 10];
+  const effCount     = countOptions.includes(count) ? count : (countOptions.filter(n => n <= count).pop() ?? countOptions[0]);
+  const selectedActive = selected.some(i => ["running", "queued"].includes(bank[i]?.job?.status ?? ""));
+
+  const buildBank = async () => {
+    const t = Math.max(10, Math.min(bankMax, Math.round(target) || 0));
+    setStarting(true);
+    try {
+      await lmsAI.bankStart(docId, selected, t);
+      toast.success(`Building the question bank (up to ${t} per chapter)…`);
+      await loadBank();
+    } catch (err: any) { toast.error(err.message ?? "Could not start"); }
+    finally { setStarting(false); }
+  };
+  const haltBank = async () => {
+    try {
+      await lmsAI.bankStop(docId, selected);
+      toast.info("Stopping after the current batch…");
+      setTimeout(loadBank, 1500);
+    } catch (err: any) { toast.error(err.message ?? "Could not stop"); }
+  };
 
   useEffect(() => {
     lmsAI.getQuizzes(docId)
@@ -471,10 +520,17 @@ function QuizTab({ docId, chapters }: { docId: string; chapters: LmsChapter[] })
     if (hasChapters && selected.length === 0) { toast.error("Pick at least one chapter"); return; }
     setGenerating(true);
     try {
-      const { quiz } = await lmsAI.generateQuiz(docId, count, hasChapters ? selected : undefined);
+      const { quiz, fromBank, repeated } = await lmsAI.generateQuiz(docId, effCount, hasChapters ? selected : undefined);
       setQuizzes(q => [quiz, ...q]);
       setActive(quiz); reset(); setPicking(false);
-      toast.success("Quiz generated!");
+      // The server should echo back which chapters it used. If it didn't, the selection was lost
+      // (usually a partly-deployed update) and the quiz is built from the start of the book.
+      if (hasChapters && !quiz.chapterLabels?.length) {
+        toast.warning("This quiz was not limited to the chapters you picked. Please tell the admin the app update may not be fully deployed.", { duration: 12000 });
+      } else {
+        toast.success(fromBank ? "Random quiz ready!" : "Quiz generated!");
+        if (fromBank && repeated) toast.info(`You've now seen almost every question in the bank, so ${repeated} in this quiz are repeats.`);
+      }
     } catch (err: any) { toast.error(err.message ?? "Generation failed"); }
     finally { setGenerating(false); }
   };
@@ -547,6 +603,11 @@ function QuizTab({ docId, chapters }: { docId: string; chapters: LmsChapter[] })
                           {c.startPage === c.endPage ? `p. ${c.startPage}` : `pp. ${c.startPage}–${c.endPage}`}
                         </span>
                       </span>
+                      {(bank[c.index]?.count ?? 0) > 0 && (
+                        <span className="shrink-0 text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-orange/10 text-orange">
+                          {bank[c.index].count.toLocaleString()} Qs
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -565,16 +626,74 @@ function QuizTab({ docId, chapters }: { docId: string; chapters: LmsChapter[] })
             </div>
           )}
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-semibold text-muted-foreground">Questions</span>
-            {[5, 10].map(n => (
+            {countOptions.map(n => (
               <button key={n} onClick={() => setCount(n)}
                 className={`h-7 px-3 rounded-lg border-2 text-xs font-bold transition-all ${
-                  count === n ? "border-orange bg-orange/10 text-orange" : "border-border text-muted-foreground hover:border-orange/50"}`}>
+                  effCount === n ? "border-orange bg-orange/10 text-orange" : "border-border text-muted-foreground hover:border-orange/50"}`}>
                 {n}
               </button>
             ))}
           </div>
+          {hasChapters && (
+            <p className="text-xs text-muted-foreground leading-snug">
+              {bankTotal >= 10
+                ? `${bankTotal.toLocaleString()} questions in the bank for your selection. Each quiz is a fresh random draw, ready instantly, with no repeats until you've seen them all.`
+                : "There is no question bank for this selection yet, so the AI writes up to 10 new questions when you press Generate."}
+            </p>
+          )}
+
+          {isAdmin && hasChapters && (
+            <div className="rounded-xl border-2 border-dashed border-border p-3 space-y-3">
+              <div>
+                <p className="text-xs font-bold uppercase tracking-wide text-muted-foreground">Question bank · admin</p>
+                <p className="text-xs text-muted-foreground mt-1 leading-snug">
+                  Build a large pool of random questions for the selected chapters so students get instant quizzes.
+                  On the free AI plan this adds about 8 questions a minute and pauses when the daily limit is reached;
+                  press Build again to continue.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-muted-foreground">Questions per chapter</span>
+                <Input type="number" min={10} max={bankMax} step={50} value={target}
+                  onChange={e => setTarget(Number(e.target.value))} className="h-8 w-24 text-sm" />
+                <Button size="sm" className="h-8 text-xs btn-orange" onClick={buildBank}
+                  disabled={selected.length === 0 || starting}>
+                  {starting ? <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin"/> : <Zap className="h-3.5 w-3.5 mr-1.5"/>}
+                  Build / resume
+                </Button>
+                {selectedActive && (
+                  <Button size="sm" variant="outline" className="h-8 text-xs" onClick={haltBank}>Stop</Button>
+                )}
+              </div>
+              {selected.length === 0 && (
+                <p className="text-[11px] text-muted-foreground">Tick the chapters above first.</p>
+              )}
+              {selected.map(i => {
+                const c = chapters.find(x => x.index === i);
+                if (!c) return null;
+                const info = bank[i], job = info?.job ?? null;
+                const have = info?.count ?? 0, goal = job?.target ?? target;
+                const pct = Math.min(100, Math.round((have / Math.max(1, goal)) * 100));
+                const label = !job ? (have ? "not running" : "not started")
+                  : ({ queued: "waiting in line…", running: "building…", paused: "paused", done: "complete",
+                       saturated: "finished (no new questions left)", error: "problem" } as const)[job.status];
+                return (
+                  <div key={i} className="space-y-1">
+                    <div className="flex justify-between gap-2 text-[11px]">
+                      <span className="font-semibold truncate">{c.title}</span>
+                      <span className="text-muted-foreground shrink-0">{have.toLocaleString()} / {goal.toLocaleString()} · {label}</span>
+                    </div>
+                    <div className="h-1.5 bg-muted rounded-full overflow-hidden">
+                      <div className="h-full bg-orange rounded-full transition-all" style={{ width: `${pct}%` }} />
+                    </div>
+                    {job?.lastError && <p className="text-[11px] text-amber-600 leading-snug">{job.lastError}</p>}
+                  </div>
+                );
+              })}
+            </div>
+          )}
 
           <Button className="w-full btn-orange" onClick={generate}
             disabled={generating || (hasChapters && selected.length === 0)}>
@@ -754,7 +873,7 @@ export default function StudyDocument() {
     if (!id) return;
     lmsDocs.get(id)
       .then(({ document: d }) => setDoc(d))
-      .catch(() => { toast.error("Document not found"); navigate("/lms/study"); })
+      .catch((err: any) => { toast.error(err?.message || "Document not found"); navigate("/lms/study"); })
       .finally(() => setLoading(false));
   }, [id]);
 
