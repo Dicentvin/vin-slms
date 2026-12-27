@@ -13,13 +13,17 @@ import {
 } from "../utils/gemini.js";
 import { sampleChapters, MAX_INPUT_CHARS, MAX_QUIZ_CHAPTERS } from "../utils/chapters.js";
 import { getRelevantContext } from "../utils/retrieval.js";
+import { canOpenDocument } from "../utils/docAccess.js";
+import { drawFromBank, getBankStatus, startBank, stopBank, BANK_MAX } from "../utils/questionBank.js";
 
 function validId(id) {
   return mongoose.Types.ObjectId.isValid(id);
 }
 
-async function getDoc(docId) {
-  return Document.findOne({ _id: docId }).lean();
+// Returns the document only if this user is allowed to use it (approved, or admin).
+async function getDoc(docId, user) {
+  const doc = await Document.findOne({ _id: docId }).lean();
+  return doc && canOpenDocument(doc, user) ? doc : null;
 }
 
 function getTextFromDoc(doc) {
@@ -34,7 +38,7 @@ export const createFlashcards = async (req, res) => {
     if (!validId(documentId))
       return res.status(400).json({ success: false, message: "Invalid document ID" });
 
-    const doc = await getDoc(documentId);
+    const doc = await getDoc(documentId, req.user);
     if (!doc)
       return res.status(404).json({ success: false, message: "Document not found" });
 
@@ -112,10 +116,11 @@ export const createQuiz = async (req, res) => {
     if (!validId(documentId))
       return res.status(400).json({ success: false, message: "Invalid document ID" });
 
-    const doc = await getDoc(documentId);
+    const doc = await getDoc(documentId, req.user);
     if (!doc)
       return res.status(404).json({ success: false, message: "Document not found" });
 
+    const wantedCount = Math.min(100, Math.max(1, parseInt(count, 10) || 10));
     const wanted = Array.isArray(chapters)
       ? [...new Set(chapters.map(Number).filter((n) => Number.isInteger(n) && n >= 0))]
       : [];
@@ -130,6 +135,26 @@ export const createQuiz = async (req, res) => {
           message: `Please pick at most ${MAX_QUIZ_CHAPTERS} chapters for one quiz.`,
         });
       }
+      // 1) The question bank first: an instant random quiz, no AI call, no repeats until all are seen.
+      const drawn = await drawFromBank({
+        documentId: doc._id, userId: req.user._id, chapterIndexes: wanted, count: wantedCount,
+      });
+      if (drawn && drawn.questions.length >= wantedCount) {
+        const names = wanted.map((i) => doc.chapters?.find((c) => c.index === i)?.title || `Chapter ${i + 1}`);
+        const quiz = await Quiz.create({
+          userId:         req.user._id,
+          documentId:     doc._id,
+          title:          `Quiz: ${names.join(", ").slice(0, 150)}`,
+          questions:      drawn.questions,
+          totalQuestions: drawn.questions.length,
+          chapters:       wanted,
+          chapterLabels:  names,
+          source:         "bank",
+        });
+        return res.status(201).json({ success: true, quiz, fromBank: true, repeated: drawn.repeated });
+      }
+
+      // 2) No (or too small a) bank: the AI writes a fresh quiz now — at most 10 questions at a time.
       const rows = await DocumentChapter.find({ documentId: doc._id, index: { $in: wanted } })
         .sort({ index: 1 })
         .lean();
@@ -148,7 +173,7 @@ export const createQuiz = async (req, res) => {
     if (text.trim().length < 50)
       return res.status(400).json({ success: false, message: "Not enough text to make a quiz from" });
 
-    const questions = await generateQuiz(text, parseInt(count), { chapterNames });
+    const questions = await generateQuiz(text, Math.min(wantedCount, 10), { chapterNames });
     if (!questions.length)
       return res.status(500).json({ success: false, message: "AI returned no questions. Please try again." });
 
@@ -194,7 +219,7 @@ export const createSummary = async (req, res) => {
     if (!validId(documentId))
       return res.status(400).json({ success: false, message: "Invalid document ID" });
 
-    const doc = await getDoc(documentId);
+    const doc = await getDoc(documentId, req.user);
     if (!doc)
       return res.status(404).json({ success: false, message: "Document not found" });
 
@@ -227,7 +252,7 @@ export const chat = async (req, res) => {
     if (!validId(documentId))
       return res.status(400).json({ success: false, message: "Invalid document ID" });
 
-    const doc = await getDoc(documentId);
+    const doc = await getDoc(documentId, req.user);
     if (!doc)
       return res.status(404).json({ success: false, message: "Document not found" });
 
@@ -305,7 +330,7 @@ export const explain = async (req, res) => {
     if (!validId(documentId))
       return res.status(400).json({ success: false, message: "Invalid document ID" });
 
-    const doc = await getDoc(documentId);
+    const doc = await getDoc(documentId, req.user);
     if (!doc)
       return res.status(404).json({ success: false, message: "Document not found" });
 
@@ -314,6 +339,74 @@ export const explain = async (req, res) => {
     return res.json({ success: true, concept, explanation });
   } catch (err) {
     console.error("explain error:", err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ── GET /api/ai/bank/:documentId ─────────────────────────────────────────────
+// How many bank questions each chapter has. Admins also get the building progress.
+export const bankStatus = async (req, res) => {
+  try {
+    const { documentId } = req.params;
+    if (!validId(documentId))
+      return res.status(400).json({ success: false, message: "Invalid document ID" });
+    const doc = await getDoc(documentId, req.user);
+    if (!doc) return res.status(404).json({ success: false, message: "Document not found" });
+
+    const chapters = await getBankStatus(doc._id, { withJobs: req.user.role === "admin" });
+    return res.json({ success: true, max: BANK_MAX, chapters });
+  } catch (err) {
+    console.error("bankStatus error:", err);
+    return res.status(500).json({ success: false, message: "Could not read the question bank" });
+  }
+};
+
+const cleanIndexes = (list) =>
+  Array.isArray(list)
+    ? [...new Set(list.map(Number).filter((n) => Number.isInteger(n) && n >= 0))].slice(0, 60)
+    : [];
+
+// ── POST /api/ai/bank/start (admin) ──────────────────────────────────────────
+// Body: { documentId, chapterIndexes: number[], target }  — build / extend / resume the bank.
+export const bankStart = async (req, res) => {
+  try {
+    if (req.user.role !== "admin")
+      return res.status(403).json({ success: false, message: "Only the admin can build the question bank." });
+    const { documentId, chapterIndexes, target } = req.body;
+    if (!validId(documentId))
+      return res.status(400).json({ success: false, message: "Invalid document ID" });
+    const doc = await getDoc(documentId, req.user);
+    if (!doc) return res.status(404).json({ success: false, message: "Document not found" });
+
+    const indexes = cleanIndexes(chapterIndexes);
+    if (!indexes.length)
+      return res.status(400).json({ success: false, message: "Pick at least one chapter." });
+
+    const jobs = await startBank({ documentId: doc._id, chapterIndexes: indexes, target, userId: req.user._id });
+    if (!jobs.length)
+      return res.status(404).json({ success: false, message: "Those chapters were not found. Re-upload the document." });
+    return res.status(202).json({ success: true, started: jobs.length });
+  } catch (err) {
+    console.error("bankStart error:", err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ── POST /api/ai/bank/stop (admin) ───────────────────────────────────────────
+export const bankStop = async (req, res) => {
+  try {
+    if (req.user.role !== "admin")
+      return res.status(403).json({ success: false, message: "Only the admin can stop the question bank." });
+    const { documentId, chapterIndexes } = req.body;
+    if (!validId(documentId))
+      return res.status(400).json({ success: false, message: "Invalid document ID" });
+    const doc = await getDoc(documentId, req.user);
+    if (!doc) return res.status(404).json({ success: false, message: "Document not found" });
+
+    await stopBank({ documentId: doc._id, chapterIndexes: cleanIndexes(chapterIndexes) });
+    return res.json({ success: true });
+  } catch (err) {
+    console.error("bankStop error:", err);
     return res.status(500).json({ success: false, message: err.message });
   }
 };
