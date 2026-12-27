@@ -43,6 +43,15 @@ export interface Quiz {
   _id: string; title: string;
   questions: QuizQuestion[]; totalQuestions: number;
   chapters?: number[]; chapterLabels?: string[]; createdAt?: string;
+  source?: "ai" | "bank";
+}
+export interface BankJobInfo {
+  status: "queued" | "running" | "paused" | "done" | "saturated" | "error";
+  target: number; generated: number; duplicates: number; lastError?: string;
+}
+export interface BankChapterStatus {
+  chapterIndex: number; count: number;
+  job: BankJobInfo | null;        // only the admin receives job details
 }
 export interface ChatMessage { role: "user" | "assistant"; content: string; }
 export interface LmsUser {
@@ -207,7 +216,26 @@ export const lmsAI = {
     fetch(`${BASE}/api/ai/quiz`, {
       method: "POST", headers: jsonHeaders(),
       body: JSON.stringify({ documentId, count, chapters }),
-    }).then(handle<{ success: boolean; quiz: Quiz }>),
+    }).then(handle<{ success: boolean; quiz: Quiz; fromBank?: boolean; repeated?: number }>),
+
+  // ── Question bank ──────────────────────────────────────────────────────────
+  // Questions per chapter (everyone) plus building progress (admin only)
+  bankStatus: (documentId: string) =>
+    fetch(`${BASE}/api/ai/bank/${documentId}`, { headers: authHeaders() })
+      .then(handle<{ success: boolean; max: number; chapters: BankChapterStatus[] }>),
+
+  // Admin: build / extend / resume the bank for these chapters, up to `target` questions each
+  bankStart: (documentId: string, chapterIndexes: number[], target: number) =>
+    fetch(`${BASE}/api/ai/bank/start`, {
+      method: "POST", headers: jsonHeaders(),
+      body: JSON.stringify({ documentId, chapterIndexes, target }),
+    }).then(handle<{ success: boolean; started: number }>),
+
+  bankStop: (documentId: string, chapterIndexes: number[]) =>
+    fetch(`${BASE}/api/ai/bank/stop`, {
+      method: "POST", headers: jsonHeaders(),
+      body: JSON.stringify({ documentId, chapterIndexes }),
+    }).then(handle<{ success: boolean }>),
 
   getQuizzes: (documentId: string) =>
     fetch(`${BASE}/api/ai/quiz/${documentId}`, { headers: authHeaders() })
