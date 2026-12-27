@@ -31,13 +31,14 @@ function parseJSON(raw) {
 }
 
 // ── Core generate helper ──────────────────────────────────
-async function generate(systemPrompt, userPrompt, maxTokens = 2048) {
+// Returns { text, usage } so callers that pace themselves (the question bank) can see real token use.
+async function generateWithUsage(systemPrompt, userPrompt, maxTokens = 2048, { temperature = 0.2 } = {}) {
   // gpt-oss models "think" before answering and that thinking counts toward
   // max_tokens, so give them a little extra room and keep the thinking short.
   const reasoning = MODEL.startsWith("openai/gpt-oss");
   const response = await client.chat.completions.create({
     model:       MODEL,
-    temperature: 0.2,
+    temperature,
     max_tokens:  reasoning ? maxTokens + 1000 : maxTokens,
     ...(reasoning ? { reasoning_effort: "low" } : {}),
     messages: [
@@ -45,7 +46,56 @@ async function generate(systemPrompt, userPrompt, maxTokens = 2048) {
       { role: "user",   content: userPrompt },
     ],
   });
-  return response.choices[0]?.message?.content?.trim() ?? "";
+  return {
+    text:  response.choices[0]?.message?.content?.trim() ?? "",
+    usage: response.usage ?? null,
+  };
+}
+
+async function generate(systemPrompt, userPrompt, maxTokens = 2048) {
+  return (await generateWithUsage(systemPrompt, userPrompt, maxTokens)).text;
+}
+
+// ─────────────────────────────────────────────────────────
+// QUESTION BANK — a batch of questions about ONE short passage
+// ─────────────────────────────────────────────────────────
+const BATCH_REPLY_TOKENS = (n) => n * 220 + 400;
+
+/** Rough number of tokens one batch request will count against the per-minute limit. */
+export function estimateBatchTokens(passageChars, n) {
+  const reasoningReserve = MODEL.startsWith("openai/gpt-oss") ? 1000 : 0;
+  return Math.ceil((passageChars + 900) / 3.3) + BATCH_REPLY_TOKENS(n) + reasoningReserve;
+}
+
+/**
+ * Ask for `n` multiple-choice questions about `passage`.
+ * Returns { items, usage } — `items` is the raw parsed array (validated by the caller).
+ */
+export async function generateQuestionBatch(passage, n, { chapterTitle = "", style = "" } = {}) {
+  const system = `You write high-quality multiple-choice exam questions for students.
+IMPORTANT: Respond with ONLY a valid JSON array. No markdown, no commentary.`;
+
+  const user = `Write exactly ${n} multiple-choice questions about the passage below${chapterTitle ? ` (from the chapter "${chapterTitle}")` : ""}.
+Question style for this batch: ${style || "a mix of facts and understanding"}.
+
+Rules:
+- Use only facts that are in the passage.
+- Every question must make sense on its own. Never write "according to the passage/text" or "in the passage".
+- Exactly 4 options, written as plain text with NO letters or numbers in front (no "A.", "B)").
+- Exactly one option is correct; the other three are plausible but clearly wrong.
+- Never use "all of the above", "none of the above" or "both A and B" as options.
+- Spread the correct answer across positions 0, 1, 2 and 3.
+- Give a one-sentence explanation.
+
+Return ONLY this JSON:
+[{"question":"...","options":["...","...","...","..."],"correctIndex":0,"explanation":"..."}]
+
+PASSAGE:
+"""${passage}"""`;
+
+  const { text, usage } = await generateWithUsage(system, user, BATCH_REPLY_TOKENS(n), { temperature: 0.8 });
+  const parsed = parseJSON(text);
+  return { items: Array.isArray(parsed) ? parsed : [], usage };
 }
 
 // ─────────────────────────────────────────────────────────
