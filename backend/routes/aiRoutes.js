@@ -11,6 +11,9 @@ import {
   getChatHistory,
   clearChatHistory,
   explain,
+  bankStatus,
+  bankStart,
+  bankStop,
 } from "../controllers/aiController.js";
 
 const router = express.Router();
@@ -24,6 +27,11 @@ router.patch("/flashcards/:id", updateFlashcard);
 // Quiz
 router.post("/quiz", createQuiz);
 router.get("/quiz/:documentId", getQuizzes);
+
+// Question bank (admin builds it; everyone can read the counts)
+router.get("/bank/:documentId", bankStatus);
+router.post("/bank/start", bankStart);
+router.post("/bank/stop", bankStop);
 
 // Summary
 router.post("/summary", createSummary);
