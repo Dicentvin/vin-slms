@@ -97,12 +97,13 @@ function Pagination({ page, total, pageSize, onPage, onPageSize }: {
 
 // ─── Shared Table ─────────────────────────────────────────────────────────────
 function DocTable({
-  docs, loading, title, icon, headerColor, showStatus, showApprove,
+  docs, loading, title, icon, headerColor, showStatus, showApprove, canReview,
   onDelete, onApprove, onEmpty, emptyTitle, emptyDesc,
 }: {
   docs: LmsDocument[]; loading: boolean;
   title: string; icon: React.ReactNode; headerColor: string;
   showStatus?: boolean; showApprove?: boolean;
+  canReview?: boolean; // admin: may open documents that are not approved yet
   onDelete?: (id: string) => void;
   onApprove?: (id: string, action: "approve" | "reject") => void;
   onEmpty?: () => void;
@@ -178,6 +179,8 @@ function DocTable({
               {paginated.map(doc => {
                 const id = doc._id ?? (doc as any).id ?? "";
                 const fileType = doc.fileType ?? "";
+                // Only approved documents can be opened — admins can also open pending ones to review them.
+                const locked = !canReview && doc.approvalStatus !== "approved";
                 return (
                   <tr key={id} className="hover:bg-muted/30 transition-colors group">
                     {/* Title */}
@@ -238,11 +241,21 @@ function DocTable({
                     {/* Actions */}
                     <td className="py-3">
                       <div className="flex items-center justify-end gap-1.5">
-                        <button onClick={() => navigate(`/lms/study/${id}`)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#3ecf8e]/10 text-[#3ecf8e] hover:bg-[#3ecf8e]/20 border border-[#3ecf8e]/20 transition-colors text-[10px] font-bold">
-                          <Eye className="h-3 w-3" />
-                          <span className="hidden sm:inline">View</span>
-                        </button>
+                        {locked ? (
+                          <span title={doc.approvalStatus === "rejected"
+                              ? "Not approved by the admin"
+                              : "Waiting for admin approval — you can open it once it is approved"}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-muted text-muted-foreground border border-border text-[10px] font-bold cursor-not-allowed">
+                            <Clock className="h-3 w-3" />
+                            <span className="hidden sm:inline">{doc.approvalStatus === "rejected" ? "Not approved" : "Awaiting approval"}</span>
+                          </span>
+                        ) : (
+                          <button onClick={() => navigate(`/lms/study/${id}`)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#3ecf8e]/10 text-[#3ecf8e] hover:bg-[#3ecf8e]/20 border border-[#3ecf8e]/20 transition-colors text-[10px] font-bold">
+                            <Eye className="h-3 w-3" />
+                            <span className="hidden sm:inline">View</span>
+                          </button>
+                        )}
                         {showApprove && doc.approvalStatus === "pending" && onApprove && (
                           <>
                             <button onClick={() => onApprove(id, "approve")}
@@ -312,7 +325,7 @@ function UploadModal({ open, onClose, onSuccess, defaultClass, defaultTerm, role
       if (term)    fd.append("term",      term);
       if (subject) fd.append("subject",   subject);
       const { document } = await lmsDocs.upload(fd);
-      toast.success(role === "student" ? "Note uploaded! Awaiting teacher approval." : "Material uploaded!");
+      toast.success(role === "admin" ? "Material uploaded and published!" : "Uploaded! It will be available once an admin approves it.");
       onSuccess(document);
       reset(); onClose();
     } catch (err: any) {
@@ -329,10 +342,10 @@ function UploadModal({ open, onClose, onSuccess, defaultClass, defaultTerm, role
           </DialogTitle>
         </DialogHeader>
 
-        {role === "student" && (
+        {role !== "admin" && (
           <div className="flex items-start gap-2 p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-300">
             <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
-            Student uploads require teacher/admin approval before appearing in the shared library.
+            Every upload must be approved by an admin before it can be opened or used. You can follow its status under My Uploads.
           </div>
         )}
 
@@ -414,7 +427,7 @@ export default function StudyHub() {
   const [searchParams, setSearchParams] = useSearchParams();
   const { user } = useAuth();
   const role = user?.role ?? "student";
-  const isTeacherOrAdmin = role === "teacher" || role === "admin";
+  const isAdmin = role === "admin"; // only the admin approves uploads
 
   const [myDocs,     setMyDocs]     = useState<LmsDocument[]>([]);
   const [sharedDocs, setSharedDocs] = useState<LmsDocument[]>([]);
@@ -455,7 +468,7 @@ export default function StudyHub() {
         lmsDocs.list(classTermParams),
         lmsDocs.listShared(classTermParams),
       ];
-      if (isTeacherOrAdmin) fetches.push(lmsDocs.listPending());
+      if (isAdmin) fetches.push(lmsDocs.listPending());
 
       const results = await Promise.all(fetches);
       const my     = results[0].documents ?? [];
@@ -465,7 +478,7 @@ export default function StudyHub() {
       // Show ALL public approved docs in Teacher Materials table — do not exclude own
       setSharedDocs(shared);
 
-      if (isTeacherOrAdmin && results[2]) {
+      if (isAdmin && results[2]) {
         setPendingDocs(results[2].documents ?? []);
       }
     } catch (err) {
@@ -521,7 +534,7 @@ export default function StudyHub() {
           </h1>
           <p className="text-muted-foreground mt-0.5 text-sm">
             {role === "student"
-              ? "Your uploads and teacher-published materials"
+              ? "Your uploads and materials approved by the admin"
               : "Manage and publish study materials"}
           </p>
         </div>
@@ -594,11 +607,11 @@ export default function StudyHub() {
       </div>
 
       {/* ── Pending banner ─────────────────────────────────── */}
-      {isTeacherOrAdmin && pendingDocs.length > 0 && (
+      {isAdmin && pendingDocs.length > 0 && (
         <div className="flex items-center gap-3 p-3 rounded-xl border-2 border-amber-300 bg-amber-50 dark:bg-amber-950/20">
           <Clock className="h-4 w-4 text-amber-600 shrink-0" />
           <p className="text-sm font-semibold text-amber-800 dark:text-amber-300 flex-1">
-            {pendingDocs.length} submission{pendingDocs.length > 1 ? "s" : ""} awaiting review
+            {pendingDocs.length} upload{pendingDocs.length > 1 ? "s" : ""} awaiting your approval
           </p>
         </div>
       )}
@@ -607,13 +620,13 @@ export default function StudyHub() {
       <DocTable
         docs={filteredShared}
         loading={loading}
-        title={role === "student" ? "Teacher Materials" : "Published Materials"}
+        title={role === "admin" ? "Published Materials" : "Approved Materials"}
         icon={<GraduationCap className="h-3.5 w-3.5 text-white" />}
         headerColor="gradient-navy"
-        emptyTitle={role === "student" ? "No teacher materials yet" : "No published materials"}
-        emptyDesc={role === "student"
-          ? "Your teachers haven't uploaded any approved materials yet. Check back soon."
-          : "Materials you upload are automatically published here for students."}
+        emptyTitle={role === "admin" ? "No published materials" : "No approved materials yet"}
+        emptyDesc={role === "admin"
+          ? "Materials you upload are published here automatically for all students."
+          : "Nothing has been approved yet. Approved materials from everyone appear here for all students."}
       />
 
       {/* ── Table 2: My Uploads ────────────────────────────── */}
@@ -623,28 +636,29 @@ export default function StudyHub() {
         title="My Uploads"
         icon={<Upload className="h-3.5 w-3.5 text-black" />}
         headerColor="bg-gradient-to-r from-[#3ecf8e] to-[#059669]"
-        showStatus={role === "student"}
+        showStatus={role !== "admin"}
         onDelete={handleDelete}
         onEmpty={() => setUploadOpen(true)}
         emptyTitle="No uploads yet"
-        emptyDesc={role === "student"
-          ? "Upload your study notes to get AI tools and share with teachers."
-          : "Upload teaching materials for your students."}
+        emptyDesc={role === "admin"
+          ? "Upload teaching materials for your students."
+          : "Upload your study notes. Once an admin approves them they appear for everyone and get AI tools."}
       />
 
-      {/* ── Table 3: Pending Approvals (teacher/admin only) ── */}
-      {isTeacherOrAdmin && (
+      {/* ── Table 3: Pending Approvals (admin only) ── */}
+      {isAdmin && (
         <DocTable
           docs={filteredPending}
           loading={loading}
-          title="Pending Student Submissions"
+          title="Pending Approval"
           icon={<Clock className="h-3.5 w-3.5 text-white" />}
           headerColor="gradient-orange"
           showStatus
           showApprove
+          canReview
           onApprove={handleApprove}
-          emptyTitle="No pending submissions"
-          emptyDesc="All student notes have been reviewed."
+          emptyTitle="Nothing waiting for approval"
+          emptyDesc="All uploads have been reviewed."
         />
       )}
 
