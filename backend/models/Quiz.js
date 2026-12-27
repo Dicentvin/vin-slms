@@ -6,6 +6,7 @@ const questionSchema = new mongoose.Schema(
     options: [String],
     correctAnswer: { type: String, required: true },
     explanation: { type: String, default: "" },
+    bankId:      { type: mongoose.Schema.Types.ObjectId },   // set when the question came from the question bank
   },
   { _id: false }
 );
@@ -27,6 +28,7 @@ const quizSchema = new mongoose.Schema(
     totalQuestions: { type: Number, default: 0 },
     chapters:       [Number],   // chapter indexes this quiz was made from (empty = whole document)
     chapterLabels:  [String],   // their titles, for display
+    source:         { type: String, enum: ["ai", "bank"], default: "ai" },
   },
   { timestamps: true }
 );
