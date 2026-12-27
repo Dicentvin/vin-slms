@@ -10,6 +10,8 @@ import ChatHistory  from "../models/ChatHistory.js";
 import { extractTextFromFile } from "../utils/fileParser.js";
 import { splitTextIntoChunks } from "../utils/chunker.js";
 import { buildChapters } from "../utils/chapters.js";
+import { isAdmin as userIsAdmin, canOpenDocument, notApprovedMessage } from "../utils/docAccess.js";
+import { deleteBank } from "../utils/questionBank.js";
 
 // ── Upload to Cloudinary then clean up temp file ─────────────────────────────
 const cloudinaryReady = () =>
@@ -151,7 +153,7 @@ export const uploadDocument = async (req, res) => {
       success: true,
       message: isAdmin
         ? "Material uploaded and published successfully."
-        : "Note uploaded. Awaiting teacher approval.",
+        : "Uploaded. It will be available once an admin approves it.",
       document: {
         _id:            doc._id,
         title:          doc.title,
@@ -182,7 +184,7 @@ export const uploadDocument = async (req, res) => {
 // Query params:
 //   shared=true              → public approved docs (teacher/admin materials)
 //   uploaderRole=teacher     → filter by uploader role (combine with shared=true)
-//   status=pending           → pending approval docs (teacher/admin only)
+//   status=pending           → pending approval docs (admin only)
 //   class, term, subject     → classification filters — applied to ALL modes
 //   (no special param)       → own documents (userId === me)
 export const getDocuments = async (req, res) => {
@@ -203,8 +205,8 @@ export const getDocuments = async (req, res) => {
       if (uploaderRole) filter.uploaderRole = uploaderRole;
 
     } else if (status === "pending") {
-      // Pending approvals — teacher/admin only
-      if (role !== "teacher" && role !== "admin") {
+      // Pending approvals — admin only
+      if (role !== "admin") {
         return res.status(403).json({ success: false, message: "Not authorized" });
       }
       filter = { approvalStatus: "pending" };
@@ -242,12 +244,12 @@ export const getDocument = async (req, res) => {
     const doc = await Document.findById(req.params.id).select("-extractedText -chunks");
     if (!doc) return res.status(404).json({ success: false, message: "Document not found" });
 
-    const isOwner      = doc.userId.toString() === req.user._id.toString();
-    const isAccessible = doc.isPublic && doc.approvalStatus === "approved";
-    const isStaff      = req.user.role === "teacher" || req.user.role === "admin";
-
-    if (!isOwner && !isAccessible && !isStaff) {
-      return res.status(403).json({ success: false, message: "Access denied" });
+    // Only approved documents can be opened — except by an admin, who reviews them.
+    if (!canOpenDocument(doc, req.user)) {
+      const isOwner = doc.userId.toString() === req.user._id.toString();
+      return isOwner
+        ? res.status(403).json({ success: false, message: notApprovedMessage(doc) })
+        : res.status(404).json({ success: false, message: "Document not found" });
     }
 
     return res.json({ success: true, document: doc });
@@ -263,8 +265,8 @@ export const approveDocument = async (req, res) => {
       return res.status(400).json({ success: false, message: "Invalid document ID" });
     }
 
-    if (req.user.role !== "teacher" && req.user.role !== "admin") {
-      return res.status(403).json({ success: false, message: "Not authorized" });
+    if (!userIsAdmin(req.user)) {
+      return res.status(403).json({ success: false, message: "Only the admin can approve or reject documents." });
     }
 
     const { action, rejectionReason } = req.body;
@@ -298,7 +300,11 @@ export const deleteDocument = async (req, res) => {
       return res.status(400).json({ success: false, message: "Invalid document ID" });
     }
 
-    const doc = await Document.findOne({ _id: req.params.id, userId: req.user._id });
+    // Owners can delete their own documents; an admin can delete any document.
+    const query = userIsAdmin(req.user)
+      ? { _id: req.params.id }
+      : { _id: req.params.id, userId: req.user._id };
+    const doc = await Document.findOne(query);
     if (!doc) return res.status(404).json({ success: false, message: "Document not found" });
 
     await deleteFromCloudinary(doc.cloudPublicId || doc.filePath, doc.cloudResourceType || "image");
@@ -308,6 +314,7 @@ export const deleteDocument = async (req, res) => {
       Quiz.deleteMany({ documentId: doc._id }),
       ChatHistory.deleteMany({ documentId: doc._id }),
       DocumentChapter.deleteMany({ documentId: doc._id }),
+      deleteBank(doc._id),
     ]);
 
     await doc.deleteOne();
