@@ -106,7 +106,7 @@ export default function StudentDashboard() {
             {pendingCount > 0 && (
               <div className="mt-3 inline-flex items-center gap-2 bg-orange-500/20 border border-orange-400/30 text-orange-200 text-xs font-bold px-3 py-1.5 rounded-full">
                 <Clock className="h-3.5 w-3.5" />
-                {pendingCount} note{pendingCount > 1 ? "s" : ""} awaiting teacher approval
+                {pendingCount} note{pendingCount > 1 ? "s" : ""} awaiting admin approval
               </div>
             )}
           </div>
